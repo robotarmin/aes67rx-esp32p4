@@ -81,10 +81,10 @@ menu "AES67 vevo"
         config AES67_I2S_BUFS
             int "DMA pufferek szama"
             range 2 8
-            default 3
+            default 2
             help
-                A kimeneti kesleltetes (szam x meret) keret, 3 x 32 keret = 2 ms. A feladatnak
-                (szam - 1) puffernyi ideje van egy puffer toltesere.
+                A kimeneti kesleltetes (szam x meret) keret, 2 x 32 keret = 1,33 ms. A feladatnak
+                (szam - 1) puffernyi ideje van egy puffer toltesere (2 x 32: 0,67 ms).
         config AES67_I2S_APLL_TUNE
             bool "I2S ora hangolasa a PTP orahoz (APLL; bitpontos kimenet, resampler nelkul)"
             default y

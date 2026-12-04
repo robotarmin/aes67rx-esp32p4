@@ -57,6 +57,7 @@
 #define LINK_SLEW    1000e-6      /* a link offset valtozasa legfeljebb 1000 ppm (1,7 cent) */
 #define GRACE_S      5.0
 #define SETTLE_S     8.0          /* ekkorra az indulasi 2 s-os meresi blokkok kiesnek */
+#define STARTUP_S    3.0          /* elso indulas: ennyi ideig csak merunk (atviteli kiugras) */
 #define APLL_EVERY   8            /* APLL frissites minden 8. periodusban */
 #define TAPS         32
 #define HALF         (TAPS / 2)
@@ -181,14 +182,15 @@ static int64_t now_samples(const audio_t *a, int mode, double *frac)
 }
 
 /* Automatikus link offset: a feltoltott puffer a teljes DMA-gyurun at szol (nbuf puffer,
- * resamplerrel annak fel ablaka is), plusz feladat-kesleltetes; ehhez egy csomagnyi ido,
- * a mert legnagyobb atvitel es a jitter szerinti tartalek. */
+ * resamplerrel annak fel ablaka is), plusz 0,1 ms feladat-kesleltetes; ehhez egy csomagnyi
+ * ido, a mert legnagyobb atvitel, a jitter szerinti tartalek es 0,25 ms; 0,25 ms-ra kerekitve.
+ * Ha keves, a kesve erkezo csomagok 1 ms-onkent emelik (audio_thread). */
 static double auto_link(const audio_t *a, const jb_stats_t *js)
 {
-    double out = ((double)a->nbuf * a->frames + (a->apll ? 0 : TAPS)) * 1000.0 / a->rate + 0.2;
+    double out = ((double)a->nbuf * a->frames + (a->apll ? 0 : TAPS)) * 1000.0 / a->rate + 0.1;
     double pkt = (js->pkt_frames ? js->pkt_frames : a->rate / 1000) * 1000.0 / a->rate;
-    double L = out + pkt + js->transit_ms + fmax(0.5, 4.0 * js->jitter_ms) + 0.5;
-    return fmin(ceil(L * 2.0) / 2.0, MAX_LINK_MS);
+    double L = out + pkt + js->transit_ms + fmax(0.25, 3.0 * js->jitter_ms) + 0.25;
+    return fmin(ceil(L * 4.0) / 4.0, MAX_LINK_MS);
 }
 
 /* Egy puffer kitoltese a pos poziciotol, r aranyban (APLL modban r = 1, egesz pozicio). */
@@ -240,6 +242,7 @@ static void *audio_thread(void *arg)
     double pos_f = 0, offd = 0;
     double L = 0, ratio = 1, icorr = 0, ef = 0, t_sync = 0, t_win = 0, r = 1;
     uint64_t late0 = 0, resyncs = 0, missing = 0, xruns = 0;
+    int64_t ready_since = 0;       /* az elso indulas elotti meresi ido kezdete */
     dma_evt_t ev;
 
     while (a->run) {
@@ -250,7 +253,9 @@ static void *audio_thread(void *arg)
         const int64_t deadline = ev.t_us + (int64_t)a->lead_us;   /* ekkor szol az elso keret */
         jb_stats_t js;
         jb_stats(a->jb, &js);
-        if (!js.ready) {
+        if (js.ready && first && !ready_since) ready_since = ev.t_us;
+        if (!js.ready || (first && ev.t_us - ready_since < (int64_t)(STARTUP_S * 1e6))) {
+            if (!js.ready) ready_since = 0;
             synced = 0;
             silence(a, ev.buf);
             pthread_mutex_lock(&a->lock);
@@ -287,7 +292,7 @@ static void *audio_thread(void *arg)
                     t_win = 0;
                     if (a->link_req <= 0 && t_sync >= GRACE_S && js.late > late0) {
                         /* kesve erkezo csomagok: a link offset novelese */
-                        double nl = fmin(MAX_LINK_MS, fmax(a->link_ms + 2.0, auto_link(a, &js)));
+                        double nl = fmin(MAX_LINK_MS, fmax(a->link_ms + 1.0, auto_link(a, &js)));
                         if (nl > a->link_ms) {
                             int hard = nl - a->link_ms > 5.0;
                             a->link_ms = nl;

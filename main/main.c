@@ -190,7 +190,7 @@ static int run(sdp_t *sp, int sapfd, int domain)
         }
         char ptp[40] = "ki";
         if (opt.ptp) snprintf(ptp, sizeof(ptp), "%s%+ld ns", ptp_locked() ? "" : "NINCS LOCK ", ptp_offset());
-        printf("RX %llu lost %llu late %llu dup %llu | jit %.2f tr %.2f buf %.1f ms | %s L %.1f ms "
+        printf("RX %llu lost %llu late %llu dup %llu | jit %.2f tr %.2f buf %.1f ms | %s L %.2f ms "
                "err %+.1f us corr %+.1f ppm xrun %llu resync %llu | PTP %s\n",
                (unsigned long long)js.received, (unsigned long long)js.lost,
                (unsigned long long)js.late, (unsigned long long)js.dup, js.jitter_ms, js.transit_ms,
