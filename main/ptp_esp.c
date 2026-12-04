@@ -2,26 +2,31 @@
  * A kód mesterséges intelligencia segítségével készült. Ezt az egyetemi szabályzatnak megfelelően itt jelölöm. [AI1]
  * PTP timeReceiver ESP32-P4-re (IEEE 1588-2008, AES67 4. es A melleklet) es a media ora (5.).
  *
- * A Linuxos ptp4l megfeleloje, hardveres idobelyegzessel:
- *   - UDP/IPv4 (224.0.1.129, 319/320), delay request-response (E2E), csak timeReceiver
- *     (clockClass 255), egylepeses es ketlepeses Sync (Follow_Up), announceReceiptTimeout 3.
+ *   - UDP/IPv4 (1588 D. melleklet), csak timeReceiver (clockClass 255), egy- es ketlepeses Sync.
+ *   - Kesleltetesmeres: delay request-response (E2E, alapeset) vagy peer-to-peer (P2P,
+ *     menuconfig; egy linken csak az egyik lehet, A.2.3). P2P-ben a szomszed Pdelay_Req-jere
+ *     ketlepesesen valaszolunk (Pdelay_Resp + Pdelay_Resp_Follow_Up).
  *   - Idobelyegek: az EMAC IEEE 1588 oraja (PHC). Vetel: minden keret hardveres idobelyeget
- *     kap (net.c, ts4all), a 319-es portra erkezoket a ptp_rx_frame() jegyzi fel. Adas: a
- *     Delay_Req-et nyers Ethernet-keretkent kuldjuk (esp_eth_transmit_ctrl_vargs), igy a
- *     meghajto visszaadja az adasi idobelyeget. DSCP EF (46) (6.2, 1. tablazat).
- *   - Grandmaster-valasztas az Announce-ok alapjan (BMCA adathalmaz-osszehasonlitas,
- *     legalabb 2 Announce, 3 intervallum utan lejar).
+ *     kap (net.c, ts4all), a 319-es portra erkezoket a ptp_rx_frame() jegyzi fel. Adas: az
+ *     esemenyuzeneteket nyers Ethernet-keretkent kuldjuk (esp_eth_transmit_ctrl_vargs), igy a
+ *     meghajto visszaadja az adasi idobelyeget. DSCP EF (46) (6.2, 1. tablazat), TTL 1.
+ *   - timeTransmitter-valasztas (BTCA, 1588 9.3): idegen timeTransmitter akkor jelolt, ha
+ *     4 Announce-intervallumon belul legalabb 2 Announce-a jott (9.3.2.4.5); adathalmaz-
+ *     osszehasonlitas a 9.3.4 szerint (azonos grandmasternel stepsRemoved es topologia);
+ *     timeReceiver-only orakent (9.3.3) a legjobb jeloltet koveti; announceReceiptTimeout
+ *     (2-10) utan LISTENING.
+ *   - Management uzenetek (15. fejezet, A.2.3): ptp_mgmt.c.
  *   - Szervo: az elso ket mintabol frekvenciabecsles es (20 us felett) leptetes, utana PI
  *     kritikus csillapitassal (idoallando 1 s -> 4 s), kiugro ertekek szurese, 1 ms felett
- *     ujraleptetes. Az utheosszt (mean path delay) 9 elemu mozgo median simitja.
- *   - A media ora maga a PHC (a grandmaster idoskalaja: TAI), ahogy Linuxon a -H mod.
+ *     ujraleptetes. Az utkesleltetest 9 elemu mozgo median simitja.
+ *   - A media ora maga a PHC (a grandmaster idoskalaja: TAI).
  */
 #include "aes67.h"
 #include "net.h"
+#include "ptp_priv.h"
 
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <math.h>
 #include <unistd.h>
 #include <arpa/inet.h>
@@ -34,12 +39,7 @@
 #include "esp_random.h"
 #include "esp_pthread.h"
 
-#define PTP_GROUP      0xE0000181u      /* 224.0.1.129 */
-#define EV_PORT        319
-#define GEN_PORT       320
-#define NFM            4                /* nyilvantartott grandmaster-jeloltek */
 #define NTS            32               /* vett esemenyuzenetek idobelyegei */
-#define MEDIAN_N       9
 #define STEP_FIRST_NS  20000
 #define STEP_NS        1000000
 #define OUTLIER_NS     100000.0
@@ -48,8 +48,12 @@
 #define TAU_RAMP       30.0
 #define MAX_PPB        500000.0
 #define DSCP_EF        (46 << 2)
+#define FM_THRESHOLD   2                /* 1588 9.3.2.4.5 */
+#define FM_WINDOW      4
 
-enum { SYNC = 0x0, DELAY_REQ = 0x1, FOLLOW_UP = 0x8, DELAY_RESP = 0x9, ANNOUNCE = 0xB };
+#ifndef CONFIG_AES67_PTP_LOG_PDELAY
+#define CONFIG_AES67_PTP_LOG_PDELAY 0
+#endif
 
 typedef struct {
     uint8_t  type, dom, flags;
@@ -59,21 +63,15 @@ typedef struct {
     int8_t   logint;
 } hdr_t;
 
-typedef struct {
-    uint8_t  port[10], gm[8];
-    uint8_t  p1, cls, acc, p2;
-    uint16_t var, steps;
-    int8_t   logint;
-    int      cnt;
-    int64_t  seen;                      /* esp_timer, us */
-} fm_t;
+ptp_state_t ptp;
+int g_fd_gen = -1;
 
 /* a kozos API allapota (mas szalak olvassak) */
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_thread;
 static volatile int g_run;
-static int     g_have_thread, g_fd_ev = -1, g_fd_gen = -1;
-static int     g_domain, g_verbose, g_ok;
+static int     g_have_thread, g_fd_ev = -1;
+static int     g_verbose, g_ok;
 static long    g_lock_ns, g_offset;
 static int64_t g_updated;
 static char    g_gmid[24];
@@ -83,30 +81,6 @@ static volatile int32_t g_ppb;           /* a PHC-ra utoljara adott korrekcio */
 static struct { uint8_t type, dom; uint16_t seq; int64_t ns; } g_ts[NTS];
 static unsigned g_ts_w;
 static portMUX_TYPE g_ts_mux = portMUX_INITIALIZER_UNLOCKED;
-
-/* protokoll- es szervoallapot: csak a PTP szal hasznalja */
-static struct {
-    uint8_t  me[10];
-    fm_t     fm[NFM];
-    int      have_master;
-    uint8_t  master[10];
-    uint16_t sync_seq;
-    int      sync_wait;
-    int64_t  sync_t2, sync_corr;
-    int      have_sync;
-    int64_t  t1, t2, c;                 /* utolso Sync: t2 - t1 - c = offset + utkesleltetes */
-    uint16_t dreq_seq, ipid;
-    int      dreq_pending;
-    int64_t  t3, dreq_next;
-    int8_t   dreq_log;
-    int64_t  dly[MEDIAN_N], delay;
-    int      ndly, idly;
-    int      state;                     /* 0 nincs minta, 1 frekvenciabecsles, 2 kovetes */
-    int64_t  x0, tl0, last_t2, step_guard;
-    double   freq, dev, t_lock;
-    int      outl;
-    int64_t  next_log;
-} s;
 
 int thread_start(pthread_t *t, void *(*fn)(void *), void *arg, int prio)
 {
@@ -161,9 +135,10 @@ static void phc_step(int64_t off)
     now -= off;
     eth_mac_time_t t = { .seconds = (uint32_t)(now / 1000000000), .nanoseconds = (uint32_t)(now % 1000000000) };
     esp_eth_mac_set_ptp_time(net_mac(), &t);
-    s.step_guard = now;                        /* ennel korabbi idobelyeg a leptetes elotti */
-    s.sync_wait = s.dreq_pending = s.have_sync = 0;
-    s.last_t2 = 0;
+    ptp.step_guard = now;                      /* ennel korabbi idobelyeg a leptetes elotti */
+    ptp.sync_wait = ptp.dreq_pending = ptp.have_sync = 0;
+    ptp.pd_state = 0;
+    ptp.last_t2 = 0;
     if (llabs(off) >= 1000000000) printf("PTP: ora leptetve %+.3f s-mal\n", -off * 1e-9);
     else printf("PTP: ora leptetve %+lld ns-mal\n", (long long)-off);
 }
@@ -239,6 +214,13 @@ int ptp_gmid(char *out, size_t n)
     return rc;
 }
 
+int ptp_port_state(void)
+{
+    if (ptp.disabled) return PS_DISABLED;
+    if (!ptp.have_master) return PS_LISTENING;
+    return ptp.state == 2 ? PS_SLAVE : PS_UNCALIBRATED;
+}
+
 /* ---- vett keretek: hardveres idobelyeg a 319-es (esemeny) portra erkezo uzenetekhez ---- */
 
 void ptp_rx_frame(const uint8_t *f, uint32_t len, const eth_mac_time_t *ts)
@@ -265,7 +247,7 @@ static int rx_ts(uint8_t type, uint16_t seq, int64_t *ns)
     taskENTER_CRITICAL(&g_ts_mux);
     for (unsigned k = 1; k <= NTS && !found; k++) {
         unsigned i = (g_ts_w - k) % NTS;
-        if (g_ts[i].ns && g_ts[i].type == type && g_ts[i].seq == seq && g_ts[i].dom == g_domain) {
+        if (g_ts[i].ns && g_ts[i].type == type && g_ts[i].seq == seq && g_ts[i].dom == ptp.domain) {
             *ns = g_ts[i].ns;
             found = 1;
         }
@@ -274,16 +256,9 @@ static int rx_ts(uint8_t type, uint16_t seq, int64_t *ns)
     return found;
 }
 
-/* ---- uzenetek ---- */
+/* ---- adas ---- */
 
-static int64_t be(const uint8_t *p, int n)
-{
-    uint64_t v = 0;
-    while (n--) v = v << 8 | *p++;
-    return (int64_t)v;
-}
-
-static int64_t ts_ns(const uint8_t *p) { return be(p, 6) * 1000000000 + be(p + 6, 4); }
+static int64_t ts_ns(const uint8_t *p) { return get_be(p, 6) * 1000000000 + get_be(p + 6, 4); }
 
 static int parse_hdr(const uint8_t *b, size_t n, hdr_t *h)
 {
@@ -291,7 +266,7 @@ static int parse_hdr(const uint8_t *b, size_t n, hdr_t *h)
     h->type = b[0] & 0x0F;
     h->dom = b[4];
     h->flags = b[6];
-    h->corr = be(b + 8, 8) >> 16;                 /* correctionField: ns * 2^16 */
+    h->corr = get_be(b + 8, 8) / 65536;           /* correctionField: ns * 2^16 */
     memcpy(h->port, b + 20, 10);
     h->seq = (uint16_t)(b[30] << 8 | b[31]);
     h->logint = (int8_t)b[33];
@@ -306,236 +281,330 @@ static uint16_t ip_sum(const uint8_t *p, size_t n)
     return (uint16_t)~sum;
 }
 
-/* Delay_Req nyers keretkent (multicast, TTL 1, DSCP EF), a hardveres adasi idobelyeggel. */
-static void send_delay_req(void)
+/* PTP uzenet nyers UDP/IPv4 multicast keretkent (TTL 1, DSCP EF). tx != NULL: hardveres
+ * adasi idobelyeg (az esemenyuzenetekhez). 0 = elkuldve. */
+static int send_raw(uint32_t group, uint16_t port, const uint8_t *msg, size_t len, int64_t *tx)
 {
-    uint8_t f[14 + 20 + 8 + 44] = { 0x01, 0x00, 0x5E, 0x00, 0x01, 0x81 };
-    uint8_t *ip = f + 14, *udp = ip + 20, *p = udp + 8;
-    const uint32_t src = net_ip();
-    if (!src) return;
+    uint8_t f[14 + 20 + 8 + 64] = { 0x01, 0x00, 0x5E };
+    uint8_t *ip = f + 14, *udp = ip + 20;
+    const uint32_t src = net_ip(), dst = htonl(group);
+    if (!src || len > 64) return -1;
+    f[3] = (uint8_t)(group >> 16 & 0x7F);
+    f[4] = (uint8_t)(group >> 8);
+    f[5] = (uint8_t)group;
     net_hwaddr(f + 6);
     f[12] = 0x08;
     ip[0] = 0x45;
     ip[1] = DSCP_EF;
-    ip[3] = 20 + 8 + 44;
-    s.ipid++;
-    ip[4] = (uint8_t)(s.ipid >> 8);
-    ip[5] = (uint8_t)s.ipid;
+    put16(ip + 2, (uint32_t)(20 + 8 + len));
+    put16(ip + 4, ++ptp.ipid);
     ip[8] = 1;
     ip[9] = 17;
     memcpy(ip + 12, &src, 4);                     /* mar halozati bajtsorrendben */
-    const uint32_t dst = htonl(PTP_GROUP);
     memcpy(ip + 16, &dst, 4);
-    const uint16_t cs = ip_sum(ip, 20);
-    ip[10] = (uint8_t)(cs >> 8);
-    ip[11] = (uint8_t)cs;
-    udp[0] = udp[2] = EV_PORT >> 8;
-    udp[1] = udp[3] = EV_PORT & 0xFF;
-    udp[5] = 8 + 44;                              /* UDP ellenorzo osszeg: 0 (IPv4-en megengedett) */
-    p[0] = DELAY_REQ;
-    p[1] = 2;
-    p[3] = 44;
-    p[4] = (uint8_t)g_domain;
-    memcpy(p + 20, s.me, 10);
-    s.dreq_seq++;
-    p[30] = (uint8_t)(s.dreq_seq >> 8);
-    p[31] = (uint8_t)s.dreq_seq;
-    p[32] = 1;
-    p[33] = 0x7F;
+    put16(ip + 10, ip_sum(ip, 20));
+    put16(udp, port);
+    put16(udp + 2, port);
+    put16(udp + 4, (uint32_t)(8 + len));         /* UDP ellenorzo osszeg: 0 (IPv4-en megengedett) */
+    memcpy(udp + 8, msg, len);
 
     eth_mac_time_t ts = { 0 };
-    s.dreq_pending = 0;
-    if (esp_eth_transmit_ctrl_vargs(net_eth(), &ts, 2, f, (uint32_t)sizeof(f)) == ESP_OK &&
-        (ts.seconds || ts.nanoseconds)) {
-        s.t3 = (int64_t)ts.seconds * 1000000000 + ts.nanoseconds;
-        s.dreq_pending = s.t3 >= s.step_guard;
+    if (esp_eth_transmit_ctrl_vargs(net_eth(), tx ? &ts : NULL, 2, f, (uint32_t)(14 + 20 + 8 + len)) != ESP_OK)
+        return -1;
+    if (tx) {
+        if (!ts.seconds && !ts.nanoseconds) return -1;
+        *tx = (int64_t)ts.seconds * 1000000000 + ts.nanoseconds;
     }
+    return 0;
 }
 
-/* ---- grandmaster-valasztas (BMCA adathalmaz-osszehasonlitas, egyszerusitve) ---- */
-
-static int better(const fm_t *a, const fm_t *b)
+static void send_delay_req(void)
 {
-    if (a->p1 != b->p1) return a->p1 < b->p1;
-    if (a->cls != b->cls) return a->cls < b->cls;
-    if (a->acc != b->acc) return a->acc < b->acc;
-    if (a->var != b->var) return a->var < b->var;
-    if (a->p2 != b->p2) return a->p2 < b->p2;
+    uint8_t p[44] = { 0 };
+    ptp_header(p, DELAY_REQ, sizeof(p), 0, ++ptp.dreq_seq, 1, 0x7F, 0);
+    ptp.dreq_pending = send_raw(PTP_GROUP, EV_PORT, p, sizeof(p), &ptp.t3) == 0 && ptp.t3 >= ptp.step_guard;
+}
+
+static void send_pdelay_req(void)
+{
+    uint8_t p[54] = { 0 };
+    ptp_header(p, PDELAY_REQ, sizeof(p), 0, ++ptp.pd_seq, 5, 0x7F, 0);
+    ptp.pd_state = send_raw(PDELAY_GROUP, EV_PORT, p, sizeof(p), &ptp.pd_t1) == 0 ? 1 : 0;
+}
+
+/* 1588 11.4.3: valasz a szomszed Pdelay_Req-jere, ketlepesesen */
+static void pdelay_respond(const hdr_t *h, int64_t t2)
+{
+    uint8_t p[54];
+    int64_t t3;
+    ptp_header(p, PDELAY_RESP, sizeof(p), 0x02, h->seq, 5, 0x7F, 0);
+    put_ts(p + 34, t2);                           /* requestReceiptTimestamp */
+    memcpy(p + 44, h->port, 10);                  /* requestingPortIdentity */
+    if (send_raw(PDELAY_GROUP, EV_PORT, p, sizeof(p), &t3)) return;
+    ptp_header(p, PDELAY_RESP_FU, sizeof(p), 0, h->seq, 5, 0x7F, h->corr);
+    put_ts(p + 34, t3);                           /* responseOriginTimestamp */
+    memcpy(p + 44, h->port, 10);
+    send_raw(PDELAY_GROUP, GEN_PORT, p, sizeof(p), NULL);
+}
+
+/* ---- timeTransmitter-valasztas (1588 9.3) ---- */
+
+static int64_t interval_us(int8_t log2s) { return (int64_t)(1e6 * pow(2.0, log2s)); }
+
+/* jelolt: FM_WINDOW Announce-intervallumon belul legalabb FM_THRESHOLD Announce */
+static int qualified(const fm_t *f, int64_t now)
+{
+    return f->cnt >= FM_THRESHOLD && now - f->t_prev <= FM_WINDOW * interval_us(ptp.log_announce);
+}
+
+/* 9.3.4 adathalmaz-osszehasonlitas: < 0 a jobb, > 0 b jobb. A fogado port mindig a mienk. */
+static int compare(const fm_t *a, const fm_t *b)
+{
     int c = memcmp(a->gm, b->gm, 8);
-    if (c) return c < 0;
-    if (a->steps != b->steps) return a->steps < b->steps;
-    return memcmp(a->port, b->port, 10) < 0;
+    if (c) {                                      /* kulonbozo grandmaster (27. abra) */
+        if (a->p1 != b->p1) return a->p1 - b->p1;
+        if (a->cls != b->cls) return a->cls - b->cls;
+        if (a->acc != b->acc) return a->acc - b->acc;
+        if (a->var != b->var) return a->var - b->var;
+        if (a->p2 != b->p2) return a->p2 - b->p2;
+        return c;
+    }
+    /* azonos grandmaster (28. abra): kevesebb lepes jobb; egy lepes kulonbsegnel a topologia
+     * (a fogado port mi vagyunk) ugyanigy dont; egyenlo lepesnel a kuldo portIdentity */
+    if (a->steps != b->steps) return a->steps < b->steps ? -1 : 1;
+    return memcmp(a->port, b->port, 10);
 }
 
-static void reset_servo(void)
+void ptp_port_reset(void)
 {
-    s.state = 0;
-    s.have_sync = s.sync_wait = s.dreq_pending = 0;
-    s.ndly = s.idly = 0;
-    s.delay = 0;
-    s.last_t2 = 0;
+    ptp.state = 0;
+    ptp.have_sync = ptp.sync_wait = ptp.dreq_pending = 0;
+    if (!ptp.p2p) {                               /* a P2P linkkesleltetes a szomszede, marad */
+        ptp.ndly = ptp.idly = 0;
+        ptp.delay = 0;
+    }
+    ptp.last_t2 = 0;
     set_state(0, 0);
 }
 
 static void select_master(int64_t now)
 {
+    const int64_t timeout = ptp.ann_timeout * interval_us(ptp.log_announce);
+    if (ptp.have_master && now - ptp.master_seen > timeout) {
+        for (int i = 0; i < NFM; i++)             /* ANNOUNCE_RECEIPT_TIMEOUT_EXPIRES */
+            if (!memcmp(ptp.fm[i].port, ptp.parent.port, 10)) ptp.fm[i].cnt = 0;
+        fprintf(stderr, "PTP: FIGYELEM: a timeTransmitter Announce-ai elmaradtak (timeout)\n");
+    }
     const fm_t *best = NULL;
     for (int i = 0; i < NFM; i++) {
-        fm_t *f = &s.fm[i];
-        int li = f->logint < -3 ? -3 : f->logint > 4 ? 4 : f->logint;
-        if (f->cnt && now - f->seen > (int64_t)(3 * 1e6 * pow(2.0, li))) f->cnt = 0;
-        if (f->cnt >= 2 && (!best || better(f, best))) best = f;
+        fm_t *f = &ptp.fm[i];
+        if (f->cnt && now - f->t_last > (timeout > FM_WINDOW * interval_us(ptp.log_announce) ?
+                                         timeout : FM_WINDOW * interval_us(ptp.log_announce)))
+            f->cnt = 0;                           /* elavult rekord */
+        if (!ptp.disabled && qualified(f, now) && (!best || compare(f, best) < 0)) best = f;
     }
-    if (best && s.have_master && !memcmp(best->port, s.master, 10)) {
-        set_gmid(best->gm);                       /* a grandmaster a port mogott valtozhat */
+    if (best && ptp.have_master && !memcmp(best->port, ptp.parent.port, 10)) {
+        ptp.parent = *best;                       /* a grandmaster a port mogott valtozhat */
+        set_gmid(best->gm);
         return;
     }
     if (best) {
         char gm[24];
-        memcpy(s.master, best->port, 10);
-        s.have_master = 1;
+        ptp.parent = *best;
+        ptp.have_master = 1;
+        ptp.master_seen = best->t_last;
         set_gmid(best->gm);
         ptp_gmid(gm, sizeof(gm));
-        printf("PTP: legjobb grandmaster %s (prioritas1 %u, clockClass %u), domain %d\n",
-               gm, best->p1, best->cls, g_domain);
-        reset_servo();
-        s.dreq_next = now;
-    } else if (s.have_master) {
-        fprintf(stderr, "PTP: FIGYELEM: a grandmaster Announce-ai elmaradtak (timeout)\n");
-        s.have_master = 0;
+        printf("PTP: legjobb grandmaster %s (prioritas1 %u, clockClass %u, stepsRemoved %u), domain %d\n",
+               gm, best->p1, best->cls, best->steps, ptp.domain);
+        ptp_port_reset();
+        ptp.dreq_next = now;
+    } else if (ptp.have_master) {
+        ptp.have_master = 0;
         set_gmid(NULL);
-        reset_servo();
+        ptp_port_reset();
     }
 }
 
 static void announce(const hdr_t *h, const uint8_t *b, size_t n, int64_t now)
 {
-    if (n < 64 || be(b + 61, 2) >= 255) return;
-    fm_t *f = NULL, *old = &s.fm[0];
+    if (n < 64 || get_be(b + 61, 2) >= 255) return;   /* stepsRemoved >= 255: eldobando (9.3.2.5) */
+    fm_t *f = NULL, *old = &ptp.fm[0];
     for (int i = 0; i < NFM && !f; i++)
-        if (s.fm[i].cnt && !memcmp(s.fm[i].port, h->port, 10)) f = &s.fm[i];
+        if (ptp.fm[i].cnt && !memcmp(ptp.fm[i].port, h->port, 10)) f = &ptp.fm[i];
     for (int i = 0; i < NFM && !f; i++)
-        if (!s.fm[i].cnt) f = &s.fm[i];
-        else if (s.fm[i].seen < old->seen) old = &s.fm[i];
+        if (!ptp.fm[i].cnt) f = &ptp.fm[i];
+        else if (ptp.fm[i].t_last < old->t_last) old = &ptp.fm[i];
     if (!f) { f = old; f->cnt = 0; }
     memcpy(f->port, h->port, 10);
     f->p1 = b[47];
     f->cls = b[48];
     f->acc = b[49];
-    f->var = (uint16_t)be(b + 50, 2);
+    f->var = (uint16_t)get_be(b + 50, 2);
     f->p2 = b[52];
     memcpy(f->gm, b + 53, 8);
-    f->steps = (uint16_t)be(b + 61, 2);
+    f->steps = (uint16_t)get_be(b + 61, 2);
     f->logint = h->logint;
-    f->seen = now;
-    f->cnt++;
+    f->t_prev = f->cnt ? f->t_last : now;
+    f->t_last = now;
+    if (f->cnt < 1000) f->cnt++;
+    if (ptp.have_master && !memcmp(h->port, ptp.parent.port, 10)) {
+        ptp.master_seen = now;                    /* timePropertiesDS a timeTransmitterbol */
+        ptp.utc_offset = (int16_t)get_be(b + 44, 2);
+        ptp.tp_flags = b[7] & 0x3F;
+        ptp.time_source = b[63];
+    }
     select_master(now);
 }
 
 /* ---- szervo ---- */
 
+static void add_delay(int64_t d)
+{
+    ptp.dly[ptp.idly] = d;
+    ptp.idly = (ptp.idly + 1) % 9;
+    if (ptp.ndly < 9) ptp.ndly++;
+    int64_t v[9];
+    memcpy(v, ptp.dly, sizeof(v));
+    for (int i = 1; i < ptp.ndly; i++)            /* beszuro rendezes, legfeljebb 9 elem */
+        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { int64_t t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
+    ptp.delay = v[ptp.ndly / 2];
+}
+
 static void delay_resp(int64_t t4)
 {
-    if (!s.have_sync || !s.dreq_pending) return;
-    s.dreq_pending = 0;
-    s.dly[s.idly] = ((s.t2 - s.t1 - s.c) + (t4 - s.t3)) / 2;
-    s.idly = (s.idly + 1) % MEDIAN_N;
-    if (s.ndly < MEDIAN_N) s.ndly++;
-    int64_t v[MEDIAN_N];
-    memcpy(v, s.dly, sizeof(v));
-    for (int i = 1; i < s.ndly; i++)               /* beszuro rendezes, legfeljebb 9 elem */
-        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) { int64_t t = v[j]; v[j] = v[j - 1]; v[j - 1] = t; }
-    s.delay = v[s.ndly / 2];
+    if (!ptp.have_sync || !ptp.dreq_pending) return;
+    ptp.dreq_pending = 0;
+    add_delay(((ptp.t2 - ptp.t1 - ptp.c) + (t4 - ptp.t3)) / 2);
 }
 
 static void sample(int64_t t1, int64_t t2, int64_t c)
 {
-    if (t2 < s.step_guard) return;
-    s.t1 = t1;
-    s.t2 = t2;
-    s.c = c;
-    s.have_sync = 1;
+    if (t2 < ptp.step_guard) return;
+    ptp.t1 = t1;
+    ptp.t2 = t2;
+    ptp.c = c;
+    ptp.have_sync = 1;
     const int64_t raw = t2 - t1 - c;               /* offset + utkesleltetes */
-    const int64_t off = raw - s.delay;
-    const double dt = s.last_t2 ? fmin(1.0, fmax(0.0, (double)(t2 - s.last_t2) * 1e-9)) : 0.125;
-    s.last_t2 = t2;
+    const int64_t off = raw - ptp.delay;
+    const double dt = ptp.last_t2 ? fmin(1.0, fmax(0.0, (double)(t2 - ptp.last_t2) * 1e-9)) : 0.125;
+    ptp.last_t2 = t2;
 
-    if (s.state == 0) {
-        s.x0 = raw;
-        s.tl0 = t2;
-        s.state = 1;
+    if (ptp.state == 0) {
+        ptp.x0 = raw;
+        ptp.tl0 = t2;
+        ptp.state = 1;
         return;
     }
-    if (s.state == 1) {                            /* az eltolas meredeksege: az orak elterese */
-        if (t2 - s.tl0 < 1000000000) return;
-        const double drift = (double)(raw - s.x0) / (double)(t2 - s.tl0) * 1e9;
-        s.freq = fmax(-MAX_PPB, fmin(MAX_PPB, s.freq - drift));
-        phc_freq(s.freq);
+    if (ptp.state == 1) {                          /* az eltolas meredeksege: az orak elterese */
+        if (t2 - ptp.tl0 < 1000000000) return;
+        const double drift = (double)(raw - ptp.x0) / (double)(t2 - ptp.tl0) * 1e9;
+        ptp.freq = fmax(-MAX_PPB, fmin(MAX_PPB, ptp.freq - drift));
+        phc_freq(ptp.freq);
         if (llabs(off) > STEP_FIRST_NS) phc_step(off);
-        s.state = 2;
-        s.t_lock = s.dev = 0;
-        s.outl = 0;
+        ptp.state = 2;
+        ptp.t_lock = ptp.dev = 0;
+        ptp.outl = 0;
         return;
     }
 
     const double a = fabs((double)off);
-    if (s.dev > 0 && a > fmax(OUTLIER_NS, 6.0 * s.dev) && s.outl < 4) {
-        s.outl++;                                  /* egy-egy kiugro (szoftveres GM) nem szamit */
+    if (ptp.dev > 0 && a > fmax(OUTLIER_NS, 6.0 * ptp.dev) && ptp.outl < 4) {
+        ptp.outl++;                                /* egy-egy kiugro (szoftveres GM) nem szamit */
         return;
     }
-    s.outl = 0;
+    ptp.outl = 0;
     if (a > STEP_NS) {
         phc_step(off);
-        s.dev = 0;
+        ptp.dev = 0;
         set_state((long)off, 0);
         return;
     }
-    s.dev = s.dev > 0 ? s.dev + (a - s.dev) / 16.0 : a;
+    ptp.dev = ptp.dev > 0 ? ptp.dev + (a - ptp.dev) / 16.0 : a;
 
     /* PI, kritikus csillapitas: kp = 1/tau, ki = 1/(4 tau^2); az integralt (frekvencia) ppb-ben */
-    s.t_lock += dt;
-    const double tau = TAU_FAST + (TAU_SLOW - TAU_FAST) * fmin(1.0, s.t_lock / TAU_RAMP);
-    s.freq = fmax(-MAX_PPB, fmin(MAX_PPB, s.freq - (double)off * dt / (4.0 * tau * tau)));
-    phc_freq(s.freq - (double)off / tau);
+    ptp.t_lock += dt;
+    const double tau = TAU_FAST + (TAU_SLOW - TAU_FAST) * fmin(1.0, ptp.t_lock / TAU_RAMP);
+    ptp.freq = fmax(-MAX_PPB, fmin(MAX_PPB, ptp.freq - (double)off * dt / (4.0 * tau * tau)));
+    phc_freq(ptp.freq - (double)off / tau);
     set_state((long)off, 1);
 
     const int64_t now = esp_timer_get_time();
-    if (g_verbose && now >= s.next_log) {
-        s.next_log = now + 1000000;
-        printf("PTP: offset %+7lld ns, utkesleltetes %lld ns, frekvencia %+.1f ppb, szoras %.0f ns\n",
-               (long long)off, (long long)s.delay, s.freq, s.dev);
+    if (g_verbose && now >= ptp.next_log) {
+        ptp.next_log = now + 1000000;
+        printf("PTP: offset %+7lld ns, %s %lld ns, frekvencia %+.1f ppb, szoras %.0f ns\n",
+               (long long)off, ptp.p2p ? "linkkesleltetes" : "utkesleltetes", (long long)ptp.delay,
+               ptp.freq, ptp.dev);
     }
 }
 
-static void handle(const uint8_t *b, size_t n, int event)
+/* ---- uzenetek ---- */
+
+static void handle(const uint8_t *b, size_t n, int event, const struct sockaddr_in *from)
 {
     hdr_t h;
-    const int64_t now = esp_timer_get_time();
-    if (parse_hdr(b, n, &h) || h.dom != g_domain || !memcmp(h.port, s.me, 10)) return;
-    if (h.type == ANNOUNCE) { announce(&h, b, n, now); return; }
-    if (!s.have_master || memcmp(h.port, s.master, 10)) return;
-
     int64_t t;
+    const int64_t now = esp_timer_get_time();
+    if (parse_hdr(b, n, &h) || h.dom != ptp.domain || !memcmp(h.port, ptp.me, 8)) return;
+    if (h.type == MANAGEMENT) {
+        if (!event) ptp_mgmt_handle(b, n, from);
+        return;
+    }
+    if (ptp.disabled) return;
+
+    if (ptp.p2p) {                                /* peer delay: a szomszeddal, nem a timeTransmitterrel */
+        switch (h.type) {
+        case PDELAY_REQ:
+            if (event && n >= 54 && rx_ts(PDELAY_REQ, h.seq, &t)) pdelay_respond(&h, t);
+            return;
+        case PDELAY_RESP:
+            if (!event || n < 54 || ptp.pd_state != 1 || h.seq != ptp.pd_seq || memcmp(b + 44, ptp.me, 10) ||
+                !rx_ts(PDELAY_RESP, h.seq, &ptp.pd_t4))
+                return;
+            if (h.flags & 0x02) {                 /* ketlepeses valaszolo: Follow_Up jon */
+                ptp.pd_t2 = ts_ns(b + 34);
+                ptp.pd_corr = h.corr;
+                memcpy(ptp.pd_peer, h.port, 10);
+                ptp.pd_state = 2;
+            } else {                              /* egylepeses: a fordulasi ido a correctionFieldben */
+                ptp.pd_state = 0;
+                if (ptp.pd_t1 >= ptp.step_guard) add_delay((ptp.pd_t4 - ptp.pd_t1 - h.corr) / 2);
+            }
+            return;
+        case PDELAY_RESP_FU:
+            if (n < 54 || ptp.pd_state != 2 || h.seq != ptp.pd_seq || memcmp(b + 44, ptp.me, 10) ||
+                memcmp(h.port, ptp.pd_peer, 10))
+                return;
+            ptp.pd_state = 0;
+            if (ptp.pd_t1 >= ptp.step_guard)      /* 11.4.3: ((t4 - t1) - (t3 - t2) - korrekciok) / 2 */
+                add_delay(((ptp.pd_t4 - ptp.pd_t1) - (ts_ns(b + 34) - ptp.pd_t2) - ptp.pd_corr - h.corr) / 2);
+            return;
+        }
+    }
+    if (h.type == ANNOUNCE) { announce(&h, b, n, now); return; }
+    if (!ptp.have_master || memcmp(h.port, ptp.parent.port, 10)) return;
+
     switch (h.type) {
     case SYNC:
         if (!event || n < 44 || !rx_ts(SYNC, h.seq, &t)) break;
+        ptp.sync_log = h.logint;
         if (h.flags & 0x02) {                      /* twoStepFlag: Follow_Up jon */
-            s.sync_seq = h.seq;
-            s.sync_t2 = t;
-            s.sync_corr = h.corr;
-            s.sync_wait = 1;
+            ptp.sync_seq = h.seq;
+            ptp.sync_t2 = t;
+            ptp.sync_corr = h.corr;
+            ptp.sync_wait = 1;
         } else
             sample(ts_ns(b + 34), t, h.corr);
         break;
     case FOLLOW_UP:
-        if (n >= 44 && s.sync_wait && h.seq == s.sync_seq) {
-            s.sync_wait = 0;
-            sample(ts_ns(b + 34), s.sync_t2, s.sync_corr + h.corr);
+        if (n >= 44 && ptp.sync_wait && h.seq == ptp.sync_seq) {
+            ptp.sync_wait = 0;
+            sample(ts_ns(b + 34), ptp.sync_t2, ptp.sync_corr + h.corr);
         }
         break;
     case DELAY_RESP:
-        if (n >= 54 && !memcmp(b + 44, s.me, 10) && h.seq == s.dreq_seq) {
-            s.dreq_log = h.logint < -4 ? -4 : h.logint > 5 ? 5 : h.logint;
+        if (!ptp.p2p && n >= 54 && !memcmp(b + 44, ptp.me, 10) && h.seq == ptp.dreq_seq) {
+            ptp.dreq_log = h.logint < -4 ? -4 : h.logint > 5 ? 5 : h.logint;
             delay_resp(ts_ns(b + 34) - h.corr);
         }
         break;
@@ -554,15 +623,26 @@ static void *ptp_thread(void *arg)
         struct timeval tv = { 0, 50000 };
         int nf = g_fd_ev > g_fd_gen ? g_fd_ev : g_fd_gen;
         if (select(nf + 1, &rs, NULL, NULL, &tv) > 0) {
+            struct sockaddr_in from;
+            socklen_t fl = sizeof(from);
             ssize_t n;
-            if (FD_ISSET(g_fd_ev, &rs) && (n = recv(g_fd_ev, b, sizeof(b), 0)) > 0) handle(b, (size_t)n, 1);
-            if (FD_ISSET(g_fd_gen, &rs) && (n = recv(g_fd_gen, b, sizeof(b), 0)) > 0) handle(b, (size_t)n, 0);
+            if (FD_ISSET(g_fd_ev, &rs) && (n = recvfrom(g_fd_ev, b, sizeof(b), 0, (struct sockaddr *)&from, &fl)) > 0)
+                handle(b, (size_t)n, 1, &from);
+            fl = sizeof(from);
+            if (FD_ISSET(g_fd_gen, &rs) && (n = recvfrom(g_fd_gen, b, sizeof(b), 0, (struct sockaddr *)&from, &fl)) > 0)
+                handle(b, (size_t)n, 0, &from);
         }
         const int64_t now = esp_timer_get_time();
         select_master(now);
-        if (s.have_master && s.state >= 1 && now >= s.dreq_next) {
+        if (ptp.disabled) continue;
+        if (ptp.p2p) {
+            if (now >= ptp.pd_next) {
+                send_pdelay_req();
+                ptp.pd_next = now + interval_us(ptp.log_pdelay);
+            }
+        } else if (ptp.have_master && ptp.state >= 1 && now >= ptp.dreq_next) {
             send_delay_req();                      /* 1588 9.5.11.2: veletlenszeru idokoz */
-            s.dreq_next = now + (int64_t)(1e6 * pow(2.0, s.dreq_log) * (0.5 + (esp_random() % 1000) / 1000.0));
+            ptp.dreq_next = now + (int64_t)(interval_us(ptp.dreq_log) * (0.5 + (esp_random() % 1000) / 1000.0));
         }
     }
     return NULL;
@@ -572,11 +652,15 @@ static int ptp_socket(uint16_t port)
 {
     int fd = socket(AF_INET, SOCK_DGRAM, 0), one = 1;
     if (fd < 0) return -1;
+    unsigned char ttl = 1;                         /* a management valaszok a linken maradnak */
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
     struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_ANY) };
     struct ip_mreq m = { .imr_multiaddr.s_addr = htonl(PTP_GROUP), .imr_interface.s_addr = htonl(INADDR_ANY) };
+    struct ip_mreq p = { .imr_multiaddr.s_addr = htonl(PDELAY_GROUP), .imr_interface.s_addr = htonl(INADDR_ANY) };
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof(m)) < 0) {
+        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &m, sizeof(m)) < 0 ||
+        setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &p, sizeof(p)) < 0) {
         close(fd);
         return -1;
     }
@@ -590,14 +674,28 @@ int ptp_start(const char *iface, int domain, int external, long lock_ns, int ver
         fprintf(stderr, "PTP: kulso ptp4l ESP32-n nem ertelmezett\n");
         return -1;
     }
-    const double freq = s.freq;                    /* a tanult oraelteres megmarad */
-    memset(&s, 0, sizeof(s));
-    s.freq = freq;
+    const double freq = ptp.freq;                  /* a tanult oraelteres megmarad */
+    char ud[sizeof(ptp.user_desc)];
+    memcpy(ud, ptp.user_desc, sizeof(ud));
+    memset(&ptp, 0, sizeof(ptp));
+    ptp.freq = freq;
     uint8_t m[6];
     net_hwaddr(m);
     const uint8_t me[10] = { m[0], m[1], m[2], 0xFF, 0xFE, m[3], m[4], m[5], 0, 1 };  /* EUI-64, port 1 */
-    memcpy(s.me, me, sizeof(me));
-    g_domain = domain;
+    memcpy(ptp.me, me, sizeof(me));
+    ptp.domain = domain;
+#ifdef CONFIG_AES67_PTP_P2P
+    ptp.p2p = 1;
+#endif
+    ptp.log_pdelay = CONFIG_AES67_PTP_LOG_PDELAY;
+    ptp.log_announce = CONFIG_AES67_PTP_LOG_ANNOUNCE;
+    ptp.ann_timeout = CONFIG_AES67_PTP_ANNOUNCE_TIMEOUT;
+    ptp.priority1 = ptp.priority2 = 128;           /* A.2.2 alapertekek */
+    ptp.utc_offset = 37;
+    ptp.sync_log = 0x7F;
+    ptp.time_source = 0xA0;                        /* INTERNAL_OSCILLATOR, amig nincs timeTransmitter */
+    if (ud[0]) memcpy(ptp.user_desc, ud, sizeof(ud));
+    else snprintf(ptp.user_desc, sizeof(ptp.user_desc), "%s;", net_hostname());
     g_lock_ns = lock_ns;
     g_verbose = verbose;
     set_gmid(NULL);
@@ -612,7 +710,8 @@ int ptp_start(const char *iface, int domain, int external, long lock_ns, int ver
         ptp_stop();
         return -1;
     }
-    printf("PTP: sajat timeReceiver, UDP/IPv4 E2E, hardveres idobelyegzes (EMAC), domain %d\n", domain);
+    printf("PTP: sajat timeReceiver, UDP/IPv4 %s, hardveres idobelyegzes (EMAC), domain %d, "
+           "announceReceiptTimeout %u, management uzenetek\n", ptp.p2p ? "P2P" : "E2E", domain, ptp.ann_timeout);
     return 0;
 }
 

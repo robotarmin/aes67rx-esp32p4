@@ -19,6 +19,9 @@ idf.py -p /dev/ttyACM0 flash monitor           # fordít, feltölt, utána mutat
 
 - **Hálózat:** a panel Ethernet-portja (IP101GRI, RMII), DHCP vagy statikus IP.
 - **PTP:** saját timeReceiver (UDP/IPv4, domain az SDP szerint) az EMAC hardveres időbélyegeivel; a médiaóra maga az EMAC PTP-órája.
+  - Késleltetésmérés: delay request-response (E2E, alapeset) vagy peer-to-peer (P2P, menuconfig). Egy linken csak az egyik működhet: P2P-hez a grandmaster is P2P-ben fusson (ptp4l: `-P` vagy `delay_mechanism P2P`). P2P-ben a szomszéd Pdelay_Req-jére is válaszol.
+  - timeTransmitter-választás az IEEE 1588-2008 9.3 szerint (jelöltség: 2 Announce 4 intervallumon belül; adathalmaz-összehasonlítás stepsRemoved-del és topológiával; announceReceiptTimeout 2–10, menuconfig).
+  - Management üzenetek (15. fejezet): GET a fő adathalmazokra (DEFAULT/CURRENT/PARENT/TIME_PROPERTIES/PORT_DATA_SET, CLOCK_DESCRIPTION az AES67 profilazonosítóval 00-0B-5E-00-01-00 stb.), SET néhány beállításra, ENABLE/DISABLE_PORT. Lekérdezés a laptopról (root kell a ptp4l írható socketjéhez): `sudo pmc -u -b 1 -d 0 'GET CURRENT_DATA_SET'`.
 - **Kimenet:** I2S, 32 bit, 2 csatorna, DMA 3 × 32 keret (2 ms). Az I2S-órát adó APLL a PTP-órához van hangolva, így a minták változatlanul, resampler nélkül szólnak (a resampleres mód a menuconfigban visszakapcsolható).
 - **Link offset:** automatikusan a mért értékekből (a laptopos PipeWire-adóval 4,5 ms), vagy fix érték a menuconfigban.
 - **Vétel:** L16/L24, 44,1/48/96 kHz, 1–64 csatorna (a DAC-ra az első kettő), tetszőleges packet time. Az lwIP IGMPv2-t tud, ezért SSM nélkül csatlakozik.

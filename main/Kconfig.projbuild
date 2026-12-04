@@ -32,6 +32,33 @@ menu "AES67 vevo"
         default 15
         depends on AES67_PTP
 
+    config AES67_PTP_P2P
+        bool "Peer-to-peer kesleltetesmeres (P2P) az E2E (delay request-response) helyett"
+        default n
+        depends on AES67_PTP
+        help
+            Egy linken csak egy mechanizmus mukodhet (AES67 A.2.3): P2P-hez a grandmaster es a
+            switchek is P2P-ben fussanak (ptp4l: delay_mechanism P2P). Az eszkoz ekkor a
+            szomszed Pdelay_Req-jere is valaszol.
+
+    config AES67_PTP_LOG_PDELAY
+        int "logMinPdelayReqInterval (2^n s)"
+        range 0 5
+        default 0
+        depends on AES67_PTP_P2P
+
+    config AES67_PTP_ANNOUNCE_TIMEOUT
+        int "announceReceiptTimeout (Announce-intervallumban)"
+        range 2 10
+        default 3
+        depends on AES67_PTP
+
+    config AES67_PTP_LOG_ANNOUNCE
+        int "logAnnounceInterval (2^n s; a timeouthoz es a jeloltseghez)"
+        range 0 4
+        default 1
+        depends on AES67_PTP
+
     config AES67_PTP_VERBOSE
         bool "PTP szervo naplozasa masodpercenkent"
         default n
