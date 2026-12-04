@@ -1,0 +1,4 @@
+# A kód mesterséges intelligencia segítségével készült. Ezt az egyetemi szabályzatnak megfelelően itt jelölöm. [AI1]
+# Csak regi (v1.x) ESP32-P4 chiphez. A boot-naplo / esptool irja ki: "Chip is ESP32-P4 (revision v1.3)".
+#   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.rev_v1" set-target esp32p4
+CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y

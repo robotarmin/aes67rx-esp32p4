@@ -1,0 +1,87 @@
+# A kód mesterséges intelligencia segítségével készült. Ezt az egyetemi szabályzatnak megfelelően itt jelölöm. [AI1]
+menu "AES67 vevo"
+
+    config AES67_STREAM
+        string "Stream (sap, sap:nev vagy sdp)"
+        default "sap:Laptop AES67"
+        help
+            sap: az elso SAP-pal bejelentett stream; sap:nev: az adott nevu (s=, reszlet is
+            eleg, kis- es nagybetu mindegy); sdp: a main/stream.sdp fajl (a firmware-be forditva).
+
+    config AES67_LINK_MS
+        string "Link offset ms-ban (0 = automatikus)"
+        default "0"
+
+    config AES67_PTP
+        bool "PTP (AES67); kikapcsolva erkezesi ido alapjan jatszik (nem AES67-megfelelo)"
+        default y
+
+    config AES67_PTP_DOMAIN
+        int "PTP domain (-1 = az SDP szerint, kulonben 0)"
+        range -1 127
+        default -1
+        depends on AES67_PTP
+
+    config AES67_PTP_LOCK_NS
+        int "PTP lock kuszob (ns)"
+        default 2000000
+        depends on AES67_PTP
+
+    config AES67_PTP_WAIT_S
+        int "Varakozas PTP lockra indulaskor (s)"
+        default 15
+        depends on AES67_PTP
+
+    config AES67_PTP_VERBOSE
+        bool "PTP szervo naplozasa masodpercenkent"
+        default n
+        depends on AES67_PTP
+
+    menu "I2S DAC (PCM5102A)"
+        config AES67_I2S_BCK_GPIO
+            int "BCK (bitora) GPIO"
+            default 20
+        config AES67_I2S_WS_GPIO
+            int "LRCK / WS GPIO"
+            default 21
+        config AES67_I2S_DOUT_GPIO
+            int "Adat (a DAC DIN labara) GPIO"
+            default 22
+        config AES67_I2S_FRAMES
+            int "DMA puffer merete (keret, 48 kHz-en; 8 tobbszorose)"
+            range 16 480
+            default 32
+        config AES67_I2S_BUFS
+            int "DMA pufferek szama"
+            range 2 8
+            default 3
+            help
+                A kimeneti kesleltetes (szam x meret) keret, 3 x 32 keret = 2 ms. A feladatnak
+                (szam - 1) puffernyi ideje van egy puffer toltesere.
+        config AES67_I2S_APLL_TUNE
+            bool "I2S ora hangolasa a PTP orahoz (APLL; bitpontos kimenet, resampler nelkul)"
+            default y
+            help
+                Kikapcsolva az I2S ora szabadon fut, es egy sinc resampler koveti a PTP orat
+                (mint Linuxon); ez +0,7 ms kesleltetes.
+    endmenu
+
+    menu "Ethernet"
+        config AES67_ETH_PHY_ADDR
+            int "PHY cim (ESP32-P4-NANO: 1)"
+            default 1
+        config AES67_ETH_PHY_RST_GPIO
+            int "PHY reset GPIO (ESP32-P4-NANO: 51, -1 = nincs)"
+            default 51
+        config AES67_STATIC_IP
+            string "Statikus IP (ures = DHCP)"
+            default ""
+        config AES67_STATIC_MASK
+            string "Halozati maszk"
+            default "255.255.255.0"
+        config AES67_STATIC_GW
+            string "Atjaro (ures = nincs)"
+            default ""
+    endmenu
+
+endmenu

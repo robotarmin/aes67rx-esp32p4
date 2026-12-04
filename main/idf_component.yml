@@ -1,0 +1,5 @@
+## A kód mesterséges intelligencia segítségével készült. Ezt az egyetemi szabályzatnak megfelelően itt jelölöm. [AI1]
+## IDF 6-tol a PHY-meghajtok (az ESP32-P4-NANO IP101GRI-je is) a komponens-tarban vannak.
+dependencies:
+  idf: ">=6.0"
+  espressif/ip101: "^1.1.0"
